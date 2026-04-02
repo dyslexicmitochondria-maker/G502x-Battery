@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Darwin
 
 struct MouseBatterySnapshot {
     let batteryPercent: Int
@@ -181,33 +182,40 @@ private struct GHubMessage: Encodable {
 
 private final class GHubSocket {
     private let host = "127.0.0.1"
-    private let port: Int32 = 9010
+    private let port: UInt16 = 9010
     private let timeout: TimeInterval = 3
 
-    private var inputStream: InputStream?
-    private var outputStream: OutputStream?
+    private var socketDescriptor: Int32 = -1
+    private var pendingReadBuffer = Data()
 
     func connect() throws {
-        var readStream: Unmanaged<CFReadStream>?
-        var writeStream: Unmanaged<CFWriteStream>?
+        socketDescriptor = socket(AF_INET, SOCK_STREAM, 0)
 
-        CFStreamCreatePairWithSocketToHost(nil, host as CFString, UInt32(port), &readStream, &writeStream)
-
-        guard let inputStream = readStream?.takeRetainedValue() as InputStream?,
-              let outputStream = writeStream?.takeRetainedValue() as OutputStream? else {
+        guard socketDescriptor >= 0 else {
             throw GHubClientError.connectionFailed
         }
 
-        self.inputStream = inputStream
-        self.outputStream = outputStream
+        var timeoutValue = timeval(
+            tv_sec: Int(timeout),
+            tv_usec: 0
+        )
 
-        inputStream.open()
-        outputStream.open()
+        setsockopt(socketDescriptor, SOL_SOCKET, SO_RCVTIMEO, &timeoutValue, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(socketDescriptor, SOL_SOCKET, SO_SNDTIMEO, &timeoutValue, socklen_t(MemoryLayout<timeval>.size))
 
-        Thread.sleep(forTimeInterval: 0.1)
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr = in_addr(s_addr: inet_addr(host))
 
-        guard inputStream.streamStatus != .error,
-              outputStream.streamStatus != .error else {
+        let connectResult = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+                Darwin.connect(socketDescriptor, sockaddrPointer, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        guard connectResult == 0 else {
             throw GHubClientError.connectionFailed
         }
 
@@ -221,6 +229,8 @@ private final class GHubSocket {
             "Sec-WebSocket-Version: 13",
             "Origin: file://",
             "Sec-WebSocket-Protocol: json",
+            "Pragma: no-cache",
+            "Cache-Control: no-cache",
             "",
             "",
         ].joined(separator: "\r\n")
@@ -235,8 +245,10 @@ private final class GHubSocket {
     }
 
     func close() {
-        inputStream?.close()
-        outputStream?.close()
+        if socketDescriptor >= 0 {
+            Darwin.close(socketDescriptor)
+            socketDescriptor = -1
+        }
     }
 
     func send(message: some Encodable) throws {
@@ -347,7 +359,7 @@ private final class GHubSocket {
     }
 
     private func writeData(_ data: Data) throws {
-        guard let outputStream else {
+        guard socketDescriptor >= 0 else {
             throw GHubClientError.connectionFailed
         }
 
@@ -357,7 +369,7 @@ private final class GHubSocket {
         while bytesWritten < buffer.count {
             let written = buffer.withUnsafeBytes { rawBuffer in
                 let baseAddress = rawBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                return outputStream.write(baseAddress.advanced(by: bytesWritten), maxLength: buffer.count - bytesWritten)
+                return Darwin.send(socketDescriptor, baseAddress.advanced(by: bytesWritten), buffer.count - bytesWritten, 0)
             }
 
             if written <= 0 {
@@ -393,9 +405,6 @@ private final class GHubSocket {
 
         return Data(prefix)
     }
-
-    private var pendingReadBuffer = Data()
-
     private func readAvailableChunk() throws -> Data? {
         if !pendingReadBuffer.isEmpty {
             let data = pendingReadBuffer
@@ -403,25 +412,21 @@ private final class GHubSocket {
             return data
         }
 
-        guard let inputStream else {
+        guard socketDescriptor >= 0 else {
             throw GHubClientError.connectionFailed
         }
 
-        if inputStream.hasBytesAvailable {
-            var buffer = [UInt8](repeating: 0, count: 8192)
-            let count = inputStream.read(&buffer, maxLength: buffer.count)
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        let count = Darwin.recv(socketDescriptor, &buffer, buffer.count, 0)
 
-            if count < 0 {
-                throw GHubClientError.connectionFailed
-            }
-
-            if count == 0 {
-                return nil
-            }
-
-            return Data(buffer.prefix(count))
+        if count < 0 {
+            throw GHubClientError.connectionFailed
         }
 
-        return nil
+        if count == 0 {
+            return nil
+        }
+
+        return Data(buffer.prefix(count))
     }
 }
